@@ -1,0 +1,5 @@
+^LICENSE\.md$
+^README\.Rmd$
+^notebooks$
+^\.ipynb_checkpoints$
+^R/\.ipynb_checkpoints$

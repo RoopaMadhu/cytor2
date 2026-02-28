@@ -1,0 +1,203 @@
+#' Partition spatial transcripts into connected components and shards
+#'
+#' This function spatially partitions transcript coordinates into connected
+#' components and further splits large components into shards (FOV-like chunks)
+#' suitable for downstream cell segmentation (e.g. Baysor).
+#'
+#' The workflow:
+#' \enumerate{
+#'   \item Identify spatially connected components via binning + connected components labeling
+#'   \item Merge small components (< 5000 transcripts) into a single component and relabel IDs
+#'   \item Split large components into shards with MiniBatch KMeans if needed
+#'   \item Write shard-level transcript CSV files
+#'   \item Optionally write a multipage PDF with QC plots and a component-size table
+#' }
+#'
+#' @param transcripts A \code{data.table} with at least \code{x_location} and \code{y_location}.
+#' @param output_dir Directory where shard CSV files will be written.
+#' @param bin_size Spatial bin size (in coordinate units) used for connectivity detection.
+#' @param max_transcripts_per_cluster Maximum transcripts allowed per output shard CSV.
+#' @param seed Random seed for MiniBatch KMeans.
+#' @param plot_dir Optional directory to save QC plots (multipage PDF).
+#'
+#' @return Invisibly returns TRUE.
+#' @export
+partition_spatial_transcripts <- function(
+  transcripts,
+  output_dir,
+  bin_size                    = 200L,
+  max_transcripts_per_cluster = 12e6L,
+  seed                        = 42L,
+  plot_dir                    = NULL  # if not NULL, save figures here
+) {
+  stopifnot(data.table::is.data.table(transcripts))
+
+  # create directories
+  fs::dir_create(output_dir, recurse = TRUE)
+  if (!is.null(plot_dir)) {
+    fs::dir_create(plot_dir, recurse = TRUE)
+
+    # open a multipage PDF for all plots
+    pdf_file <- file.path(plot_dir, "spatial_clustering_plots.pdf")
+    grDevices::pdf(pdf_file, width = 8, height = 6, onefile = TRUE)
+    on.exit(grDevices::dev.off(), add = TRUE)
+  }
+
+  # if the transcript file is small, save it and exit
+  if (nrow(transcripts) <= max_transcripts_per_cluster) {
+    data.table::fwrite(transcripts, file.path(output_dir, "transcripts_comp000_shard000.csv"))
+    return(invisible(TRUE))
+  }
+
+  # --- 1) Bin coordinates (Python parity: floor -> 0-based bins) ---
+  x_bins <- as.integer(floor(transcripts[["x_location"]] / bin_size))
+  y_bins <- as.integer(floor(transcripts[["y_location"]] / bin_size))
+
+  width  <- max(x_bins) + 1L
+  height <- max(y_bins) + 1L
+
+  # Binary mask [row, col] = [y, x]
+  binary_mask <- matrix(FALSE, nrow = height, ncol = width)
+  binary_mask[cbind(y_bins + 1L, x_bins + 1L)] <- TRUE
+
+  # --- 2) Connected components (8-connected) ---
+  cim  <- imager::as.cimg(t(binary_mask))           # x,y,1,1
+  labc <- imager::label(cim, high_connectivity = TRUE)
+  labeled_mask <- t(as.array(labc)[,,1,1])          # back to [y, x]
+
+  transcripts[, component_id := labeled_mask[cbind(y_bins + 1L, x_bins + 1L)]]
+
+  # merge all components with < 5000 transcripts together
+  comp_sizes <- transcripts[, .N, by = component_id] # find sizes of each comp
+  small_comps <- comp_sizes[N < 5000L, component_id] # find small comp
+  transcripts[, component_id_original := component_id] # save the original comp names
+  transcripts[component_id %in% small_comps, component_id := NA_integer_] # merge small comps by setting comp_id to NA
+
+  # relabel component ids
+  valid_comps <- sort(unique(transcripts$component_id[!is.na(transcripts$component_id)]))
+
+  comp_map <- data.table::data.table(
+    component_id_old = valid_comps,
+    component_id_new = seq_along(valid_comps)
+  )
+
+  transcripts[comp_map, component_id := component_id_new, on = .(component_id = component_id_old)]
+
+  # assign merged small components to the last ID
+  merged_id <- length(valid_comps) + 1L
+  transcripts[is.na(component_id), component_id := merged_id]
+
+  # === plot 1: binary mask ===
+  if (!is.null(plot_dir)) {
+    image(
+      t(binary_mask[nrow(binary_mask):1, ]),
+      col  = c("white", "black"),
+      axes = FALSE,
+      main = "Binary mask (binned tissue)"
+    )
+  }
+
+  # === plot 2: transcripts colored by component_id ===
+  if (!is.null(plot_dir)) {
+    dt_plot <- if (nrow(transcripts) > 5e5) transcripts[sample(.N, 5e5)] else transcripts
+
+    p_comp <- ggplot2::ggplot(
+      dt_plot,
+      ggplot2::aes(x = x_location, y = y_location, color = factor(component_id))
+    ) +
+      ggplot2::geom_point(size = 0.2, alpha = 0.7) +
+      ggplot2::coord_fixed() +
+      ggplot2::scale_y_reverse() +
+      ggplot2::theme_minimal() +
+      ggplot2::theme(legend.position = "right") +
+      ggplot2::labs(
+        title = "Transcripts colored by tissue component",
+        color = "Component ID"
+      )
+
+    print(p_comp)  # ggplot in PDF device
+  }
+
+  # === table: number of transcripts per component
+  comp_sizes <- transcripts[, .(n_transcripts = .N), by = component_id][order(-n_transcripts)]
+  if (!is.null(plot_dir)) {
+    grid::grid.newpage()
+    grid::grid.text(
+      "Transcripts per component",
+      y = 0.97,
+      gp = grid::gpar(fontsize = 14, fontface = "bold")
+    )
+
+    tbl <- gridExtra::tableGrob(as.data.frame(comp_sizes), rows = NULL)
+
+    # Fit table nicely on page
+    grid::pushViewport(grid::viewport(y = 0.48, height = 0.90))
+    grid::grid.draw(tbl)
+    grid::popViewport()
+  }
+
+  # --- 3) Per-component splitting ---
+  for (comp in sort(unique(transcripts$component_id))) {
+
+    large_transcripts <- transcripts[component_id == comp]
+
+    # skip tiny components - dont write them into files (<= 10 transcripts)
+    if (nrow(large_transcripts) <= 10L) next
+
+    # Case 1: small enough -> single file for this section
+    if (nrow(large_transcripts) <= max_transcripts_per_cluster) {
+
+      outp <- file.path(output_dir, sprintf("transcripts_comp%03d_shard000.csv", comp))
+      data.table::fwrite(large_transcripts, outp)
+
+    } else {
+      # Case 2: huge section -> split into shards using MiniBatch KMeans
+
+      n_components <- as.integer((nrow(large_transcripts) %/% max_transcripts_per_cluster) + 4L)
+      coords <- as.matrix(large_transcripts[, .(x_location, y_location)])
+
+      set.seed(seed)
+      mbk <- ClusterR::MiniBatchKmeans(
+        data            = coords,
+        clusters        = n_components,
+        batch_size      = 1024,
+        max_iters       = 100,
+        initializer     = "kmeans++",
+        early_stop_iter = 10,
+        verbose         = FALSE
+      )
+
+      cluster_labels <- ClusterR::predict_MBatchKMeans(coords, mbk$centroids)
+      large_transcripts[, km_cluster := cluster_labels]
+
+      # === plot: clusters within this component ===
+      if (!is.null(plot_dir)) {
+        dt_plot2 <- if (nrow(large_transcripts) > 5e5) large_transcripts[sample(.N, 5e5)] else large_transcripts
+
+        p_km <- ggplot2::ggplot(
+          dt_plot2,
+          ggplot2::aes(x = x_location, y = y_location, color = factor(km_cluster))
+        ) +
+          ggplot2::geom_point(size = 0.2, alpha = 0.7) +
+          ggplot2::coord_fixed() +
+          ggplot2::scale_y_reverse() +
+          ggplot2::theme_minimal() +
+          ggplot2::labs(
+            title = sprintf("K means clusters for component %d", comp),
+            color = "Cluster"
+          )
+
+        print(p_km)  # ggplot in PDF device
+      }
+
+      # write each kmeans cluster as shard
+      for (cl in sort(unique(cluster_labels))) {
+        subset <- large_transcripts[km_cluster == cl]
+        outp <- file.path(output_dir, sprintf("transcripts_comp%03d_shard%03d.csv", comp, as.integer(cl)))
+        data.table::fwrite(subset, outp)
+      }
+    }
+  }
+
+  invisible(TRUE)
+}
